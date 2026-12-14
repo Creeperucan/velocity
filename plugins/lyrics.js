@@ -5,7 +5,7 @@ __velocity.register("lyrics", {
   name: "Synced Lyrics",
   description: "Shows time-synced lyrics from LRCLIB in YouTube Music's own Lyrics tab, and fills the tab when YouTube Music has no lyrics for a song.",
   author: "Creeperucan",
-  version: "1.0.0",
+  version: "1.1.0",
   settings: [
     { key: "offsetMs", label: "Timing offset (ms, higher = lines appear earlier)", type: "number", min: -3000, max: 3000, step: 100, default: 250 },
     { key: "fillMissing", label: "Also show lyrics when YouTube Music has none", type: "bool", default: true },
@@ -16,8 +16,12 @@ __velocity.register("lyrics", {
       return () => {};
     }
 
-    const cache = new Map(); // "title|artist" -> { lines, plain, error, at } (missing while loading)
-    let song = null, sample = "", stable = 0, requested = "";
+    const cache = new Map(); // "title|artist" (lower case) -> { lines, plain, error, at } (missing while loading)
+    const pending = new Set(); // keys being looked up
+    const STORE = "velocity-lyrics-v1", KEEP = 100; // found lyrics are remembered between restarts
+    let saved = {};
+    try { saved = JSON.parse(localStorage.getItem(STORE)) || {}; } catch (_) {}
+    let song = null;
     let box = null, shownKey = "", els = [], activeIdx = -2, userScrollUntil = 0;
     let nativeMissing = false, forcedKey = "";
 
@@ -43,6 +47,7 @@ __velocity.register("lyrics", {
     const isDisabled = (tab) => tab.hasAttribute("disabled") || tab.getAttribute("aria-disabled") === "true";
 
     // ---- the song that is playing ----
+    const keyOf = (title, artist) => (title + "|" + artist).toLowerCase();
     function songInfo() {
       const p = velocity.player();
       if (p && p.classList.contains("ad-showing")) return song; // keep the song while an ad plays
@@ -50,7 +55,7 @@ __velocity.register("lyrics", {
       if (!md || !md.title) return null;
       const video = velocity.video();
       return {
-        key: md.title + "|" + (md.artist || ""),
+        key: keyOf(md.title, md.artist || ""),
         title: md.title,
         artist: md.artist || "",
         album: md.album || "",
@@ -67,30 +72,6 @@ __velocity.register("lyrics", {
     }
     const usable = (r) => r && !r.instrumental && (r.syncedLyrics || r.plainLyrics);
 
-    async function lookup(info) {
-      const base = { track_name: info.title, artist_name: info.artist };
-      const exact = new URLSearchParams(base);
-      if (info.album) exact.set("album_name", info.album);
-      if (info.duration > 0) exact.set("duration", String(info.duration));
-      const hit = await getJson("https://lrclib.net/api/get?" + exact);
-      if (usable(hit)) return hit;
-
-      // Artist names are often written differently, so search by title and artist, then by one free-text query.
-      const searches = [
-        "https://lrclib.net/api/search?" + new URLSearchParams(base),
-        "https://lrclib.net/api/search?" + new URLSearchParams({ q: info.title + " " + info.artist }),
-      ];
-      for (const url of searches) {
-        const all = ((await getJson(url)) || []).filter(usable);
-        // Prefer songs of about the same length: a different length is often another version of the song.
-        const sameLength = all.filter((r) => info.duration > 0 && Math.abs((r.duration || 0) - info.duration) <= 5);
-        const pool = sameLength.length ? sameLength : all;
-        const best = pool.find((r) => r.syncedLyrics) || pool[0];
-        if (best) return best;
-      }
-      return null;
-    }
-
     function parseLrc(text) {
       const out = [];
       for (const raw of String(text || "").split(/\r?\n/)) {
@@ -102,11 +83,73 @@ __velocity.register("lyrics", {
       return out.sort((a, b) => a.t - b.t);
     }
 
+    const toEntry = (r, error) => ({
+      lines: r ? parseLrc(r.syncedLyrics) : [], plain: (r && r.plainLyrics) || "", error: error || "", at: Date.now(),
+    });
+
+    function remember(key, r) {
+      delete saved[key]; // re-adding moves it to the end, so the oldest ones are dropped first
+      saved[key] = { syncedLyrics: r.syncedLyrics || "", plainLyrics: r.plainLyrics || "" };
+      for (const old of Object.keys(saved).slice(0, -KEEP)) delete saved[old];
+      try { localStorage.setItem(STORE, JSON.stringify(saved)); } catch (_) {}
+    }
+
+    // Sends all requests at the same time and uses the first good answer.
     function request(info) {
-      requested = info.key + "|" + info.duration;
-      lookup(info).then(
-        (r) => cache.set(info.key, { lines: r ? parseLrc(r.syncedLyrics) : [], plain: (r && r.plainLyrics) || "", error: "", at: Date.now() }),
-        (e) => cache.set(info.key, { lines: [], plain: "", error: String(e && e.message || e), at: Date.now() }));
+      const key = info.key;
+      if (cache.has(key) || pending.has(key)) return;
+      if (saved[key]) { cache.set(key, toEntry(saved[key])); return; }
+      pending.add(key);
+
+      const base = { track_name: info.title, artist_name: info.artist };
+      const exact = new URLSearchParams(base);
+      if (info.album) exact.set("album_name", info.album);
+      if (info.duration > 0) exact.set("duration", String(info.duration));
+      const urls = [
+        "https://lrclib.net/api/get?" + exact,
+        "https://lrclib.net/api/search?" + new URLSearchParams(base),
+        "https://lrclib.net/api/search?" + new URLSearchParams({ q: info.title + " " + info.artist }),
+      ];
+
+      // The player's length can lag behind the title, so read it again when an answer arrives.
+      const length = () => (song && song.key === key && song.duration) || info.duration;
+      const sameLength = (r) => length() > 0 && Math.abs((r.duration || 0) - length()) <= 5;
+      const found = [];
+      let left = urls.length, failed = 0, error = "", done = false;
+
+      const finish = (r) => {
+        done = true;
+        pending.delete(key);
+        cache.set(key, toEntry(r, !r && failed === urls.length ? error : ""));
+        if (r) remember(key, r);
+      };
+      const settle = () => {
+        left--;
+        if (done) return;
+        const synced = found.find((r) => r.syncedLyrics && sameLength(r));
+        if (synced) return finish(synced);
+        if (left) return;
+        const close = found.filter(sameLength);
+        const pool = close.length ? close : found;
+        finish(pool.find((r) => r.syncedLyrics) || pool[0] || null);
+      };
+      for (const url of urls) {
+        getJson(url).then(
+          (data) => { found.push(...[].concat(data || []).filter(usable)); settle(); },
+          (e) => { failed++; error = String((e && e.message) || e); settle(); });
+      }
+    }
+
+    // ---- loading the next song's lyrics before it starts ----
+    function prefetchNext() {
+      const items = [...document.querySelectorAll("ytmusic-player-queue-item")].filter((i) => !i.closest("#counterpart-renderer"));
+      const next = items[items.findIndex((i) => i.hasAttribute("selected")) + 1];
+      if (!next || !items.some((i) => i.hasAttribute("selected"))) return;
+      const read = (sel) => { const e = next.querySelector(sel); return e ? e.textContent.trim() : ""; };
+      const title = read(".song-title"), artist = read(".byline").split("\u2022")[0].trim();
+      if (!title || !artist) return;
+      const duration = read(".duration").split(":").reduce((sum, part) => sum * 60 + (Number(part) || 0), 0);
+      request({ key: keyOf(title, artist), title, artist, album: "", duration });
     }
 
     // ---- showing them ----
@@ -175,26 +218,26 @@ __velocity.register("lyrics", {
     }
 
     function tick() {
-      const tab = lyricsTab(), renderer = lyricsRenderer();
-      if (!tab || !renderer) return; // the player page is not open
-
+      // Lyrics are loaded right away, even while the player page is closed.
       const now = songInfo();
-      // A new song: wait until its details stop changing (the length can lag behind the title).
-      const sig = now ? now.key + "|" + now.duration : "";
-      if (sig !== sample) { sample = sig; stable = 0; } else if (stable < 5) stable++;
       if (!now || !song || now.key !== song.key) showNative();
       song = now;
       if (!song) return;
+
+      const known = cache.get(song.key);
+      if (known && known.error && Date.now() - known.at > 30000) cache.delete(song.key); // try again later
+      request(song);
+
+      const entry = cache.get(song.key);
+      if (entry) prefetchNext(); // only after the current song is done, so it is never slowed down
+
+      const tab = lyricsTab(), renderer = lyricsRenderer();
+      if (!tab || !renderer) return; // the player page is not open
 
       // YouTube Music disables the tab when it has no lyrics. Remember that, also after this plugin enables the tab.
       if (isDisabled(tab)) nativeMissing = true;
       else if (forcedKey !== song.key) nativeMissing = false;
 
-      const known = cache.get(song.key);
-      if (known && known.error && Date.now() - known.at > 30000) { cache.delete(song.key); requested = ""; } // try again later
-      if (stable >= 2 && requested !== song.key + "|" + song.duration && !cache.has(song.key)) request(song);
-
-      const entry = cache.get(song.key);
       const ours = entry && !entry.error && (entry.lines.length || (entry.plain && nativeMissing && s.fillMissing));
       if (!ours) return showNative();
 
