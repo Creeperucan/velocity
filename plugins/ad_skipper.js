@@ -2,6 +2,8 @@
 __velocity.register("ad-skipper", {
   name: "Ad Skipper",
   description: "Skips video ads automatically and hides ad banners.",
+  author: "Creeperucan",
+  version: "1.0.0",
   settings: [{ key: "pollMs", label: "Check interval (ms)", type: "number", min: 100, max: 2000, step: 50, default: 300 }],
   start(velocity, s) {
     const removeCss = velocity.css(`

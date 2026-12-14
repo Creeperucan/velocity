@@ -2,6 +2,8 @@
 __velocity.register("precise-volume", {
   name: "Precise Volume",
   description: "Mouse wheel over the player bar changes the volume in small steps.",
+  author: "Creeperucan",
+  version: "1.0.0",
   settings: [{ key: "step", label: "Volume step (%)", type: "number", min: 1, max: 10, step: 1, default: 2 }],
   start(velocity, s) {
     const onWheel = (e) => {
