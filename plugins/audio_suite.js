@@ -69,13 +69,19 @@ __velocity.register("audio-suite", {
     // ----- equalizer, extra quiet volume and loudness normalization -----
     // Loudness: the average level of the song so far (silent parts do not count) is compared to the target, and the
     // song is made louder or quieter by the difference. It starts again for every new song.
-    let song = "", sumPower = 0, frames = 0, normGain = 1, buf = null;
+    let warned = false, song = "", sumPower = 0, frames = 0, normGain = 1, buf = null;
     const frameMs = 250;
 
     const apply = () => {
       const a = velocity.audio(); // the shared audio connection (see runtime.js); null while it is being set up
       if (!a) return;
       const t = a.ctx.currentTime;
+      // An older Velocity has no equalizer in its audio connection: only the extra quiet volume works then.
+      if (!a.eq || !a.norm) {
+        if (!warned) { warned = true; velocity.log("warn", "plugin:audio-suite", "Update Velocity to use the equalizer and loudness normalization."); }
+        if (Math.abs(a.gain.gain.value - quiet) > 1e-4) a.gain.gain.setValueAtTime(quiet, t);
+        return;
+      }
       a.eq.forEach((f, i) => { if (Math.abs(f.gain.value - bands[i]) > 1e-4) f.gain.setTargetAtTime(bands[i], t, 0.05); });
       if (Math.abs(a.gain.gain.value - quiet) > 1e-4) a.gain.gain.setValueAtTime(quiet, t);
 
@@ -112,8 +118,8 @@ __velocity.register("audio-suite", {
       const a = velocity.audio(true); // switched off: back to the normal sound
       if (a) {
         const t = a.ctx.currentTime;
-        a.eq.forEach((f) => f.gain.setValueAtTime(0, t));
-        a.norm.gain.setValueAtTime(1, t);
+        if (a.eq) a.eq.forEach((f) => f.gain.setValueAtTime(0, t));
+        if (a.norm) a.norm.gain.setValueAtTime(1, t);
         a.gain.gain.setValueAtTime(1, t);
       }
     };
